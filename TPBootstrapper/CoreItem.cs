@@ -45,7 +45,7 @@ public class CoreItem
             string destFile = Path.Combine(installDir, Path.GetFileName(DownloadUrl));
 
             using var http = new HttpClient();
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("TPBootstrapper/1.0");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("TeknoParrotInstaller/2.0");
 
             using var resp = await http.GetAsync(DownloadUrl,
                                                  HttpCompletionOption.ResponseHeadersRead,

@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 
 namespace TPBootstrapper
 {
@@ -70,7 +69,7 @@ namespace TPBootstrapper
             new UpdaterComponent
             {
                 name = "TeknoParrotUI",
-                location = Assembly.GetExecutingAssembly().Location
+                location = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "TeknoParrotInstaller.exe")
             },
             new UpdaterComponent
             {

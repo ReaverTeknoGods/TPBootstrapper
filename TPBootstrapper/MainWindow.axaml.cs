@@ -32,7 +32,7 @@ namespace TPBootstrapper
             InitializeComponent();
             CoresListBox.ItemsSource = _cores;
             CacheFile = Path.Combine(Directory.GetCurrentDirectory(), "tpcache.json");
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("TPBootstrapper/1.0 (compat)");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("TeknoParrotInstaller/2.0 (compat)");
             InstallDirTextBox.Text = downloadDir;
             // populate components from UpdaterRegistry
             _components = UpdaterRegistry.components.Select(c => c.name).ToArray();
@@ -404,7 +404,7 @@ namespace TPBootstrapper
                 // non-fatal; ignore launch errors
             }
 
-            // close bootstrapper
+            // close installer
             try
             {
                 this.Close();

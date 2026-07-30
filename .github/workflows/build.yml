@@ -1,0 +1,158 @@
+name: Build and release TeknoParrot Installer
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+      - "[0-9]*"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_PATH: TPBootstrapper/TPBootstrapper.csproj
+  RUNTIME_IDENTIFIER: win-x64
+  PUBLISH_DIR: artifacts/publish
+
+jobs:
+  build:
+    name: Build self-contained Windows executable
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Determine application version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          }
+          else {
+            $version = dotnet msbuild $env:PROJECT_PATH -nologo -getProperty:Version
+          }
+
+          $version = $version.Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$') {
+            throw "Version '$version' must contain three or four numeric components."
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Restore packages
+        shell: pwsh
+        run: dotnet restore $env:PROJECT_PATH --runtime $env:RUNTIME_IDENTIFIER
+
+      - name: Publish self-contained executable
+        shell: pwsh
+        run: |
+          dotnet publish $env:PROJECT_PATH `
+            --configuration Release `
+            --runtime $env:RUNTIME_IDENTIFIER `
+            --self-contained true `
+            --no-restore `
+            --output $env:PUBLISH_DIR `
+            -p:PublishSingleFile=true `
+            -p:Version=${{ steps.version.outputs.version }} `
+            -p:AssemblyVersion=${{ steps.version.outputs.version }} `
+            -p:FileVersion=${{ steps.version.outputs.version }} `
+            -p:ContinuousIntegrationBuild=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false
+
+      - name: Package executable and update metadata
+        shell: pwsh
+        run: |
+          $executable = Join-Path $env:PUBLISH_DIR "TeknoParrotInstaller.exe"
+          if (-not (Test-Path -LiteralPath $executable)) {
+            throw "Published executable was not found at '$executable'."
+          }
+
+          $packageDirectory = Join-Path $env:RUNNER_TEMP "TeknoParrotInstaller"
+          New-Item -ItemType Directory -Path $packageDirectory -Force | Out-Null
+          Copy-Item -LiteralPath $executable -Destination $packageDirectory
+
+          $archivePath = Join-Path $env:GITHUB_WORKSPACE "artifacts/TeknoParrotInstaller.zip"
+          Compress-Archive `
+            -LiteralPath (Join-Path $packageDirectory "TeknoParrotInstaller.exe") `
+            -DestinationPath $archivePath `
+            -CompressionLevel Optimal `
+            -Force
+
+          $repositoryUrl = "https://github.com/$env:GITHUB_REPOSITORY"
+          $updateXml = '<?xml version="1.0" encoding="UTF-8"?>' +
+            '<item>' +
+            '<version>${{ steps.version.outputs.version }}</version>' +
+            "<url>$repositoryUrl/releases/latest/download/TeknoParrotInstaller.zip</url>" +
+            "<changelog>$repositoryUrl/releases</changelog>" +
+            '<mandatory>true</mandatory>' +
+            '</item>'
+          Set-Content `
+            -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "artifacts/autoupdate.xml") `
+            -Value $updateXml `
+            -Encoding utf8
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TeknoParrot-Installer-win-x64
+          path: |
+            artifacts/TeknoParrotInstaller.zip
+            artifacts/autoupdate.xml
+          if-no-files-found: error
+
+  release:
+    name: Publish tagged release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: TeknoParrot-Installer-win-x64
+          path: artifacts
+
+      - name: Create or update GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(
+            "artifacts/TeknoParrotInstaller.zip",
+            "artifacts/autoupdate.xml"
+          )
+
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $assets `
+              --repo $env:GITHUB_REPOSITORY `
+              --clobber
+          }
+          else {
+            gh release create $env:GITHUB_REF_NAME $assets `
+              --repo $env:GITHUB_REPOSITORY `
+              --verify-tag `
+              --generate-notes `
+              --title "TeknoParrot Installer $env:GITHUB_REF_NAME"
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub release command failed."
+          }

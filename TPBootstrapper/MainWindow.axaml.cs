@@ -20,9 +20,9 @@ namespace TPBootstrapper
 {
     public partial class MainWindow : Window
     {
+        private const string UpdatesApiBaseUrl = "https://teknoparrot.com/api/updates";
         private readonly ObservableCollection<CoreItem> _cores = new ObservableCollection<CoreItem>();
         private readonly HttpClient _httpClient = new HttpClient();
-        private readonly string[] _components;
         private readonly string CacheFile;
         private string downloadDir = Directory.GetCurrentDirectory();
 
@@ -34,16 +34,14 @@ namespace TPBootstrapper
             CacheFile = Path.Combine(Directory.GetCurrentDirectory(), "tpcache.json");
             _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("TeknoParrotInstaller/2.0 (compat)");
             InstallDirTextBox.Text = downloadDir;
-            // populate components from UpdaterRegistry
-            _components = UpdaterRegistry.components.Select(c => c.name).ToArray();
             _ = InitializeAsync();
         }
 
         private async Task InitializeAsync()
         {
-            if (!await CheckInternetAsync())
+            if (!await CheckUpdateServiceAsync())
             {
-                await ShowMessage("No internet connection detected. This app requires internet to function.");
+                await ShowMessage("The TeknoParrot update service is currently unavailable.");
             }
             checkForInstallUpdate();
 
@@ -58,11 +56,13 @@ namespace TPBootstrapper
             AutoUpdater.Start("https://github.com/nzgamer41/TPBootstrapper/releases/latest/download/autoupdate.xml");
         }
 
-        private async Task<bool> CheckInternetAsync()
+        private async Task<bool> CheckUpdateServiceAsync()
         {
             try
             {
-                using var resp = await _httpClient.GetAsync("https://api.github.com/", HttpCompletionOption.ResponseHeadersRead);
+                using var resp = await _httpClient.GetAsync(
+                    $"{UpdatesApiBaseUrl}/status",
+                    HttpCompletionOption.ResponseHeadersRead);
                 return resp.IsSuccessStatusCode;
             }
             catch
@@ -128,137 +128,68 @@ namespace TPBootstrapper
             StatusText.Text = "Refreshing core list...";
             _cores.Clear();
 
-            foreach (var comp in _components)
-            {
-                var core = await GetCoreInfoAsync(comp);
-                if (core != null)
-                {
-                    _cores.Add(core);
-                }
-            }
-
-            StatusText.Text = $"Loaded {_cores.Count} cores.";
-            await SaveCacheAsync();
-        }
-
-        private async Task<CoreItem?> GetCoreInfoAsync(string component)
-        {
-            // Map component to owner/repo using UpdaterRegistry when available
-            string owner = "teknogods";
-            string repo = component;
-            var uc = UpdaterRegistry.components.FirstOrDefault(x => string.Equals(x.name, component, StringComparison.OrdinalIgnoreCase));
-            if (uc != null)
-            {
-                if (!string.IsNullOrEmpty(uc.userName))
-                    owner = uc.userName;
-                if (!string.IsNullOrEmpty(uc.reponame))
-                    repo = uc.reponame;
-                else
-                    repo = uc.name;
-            }
-            // fallback special-case handling (kept for compatibility)
-            if (string.Equals(component, "SegaToolsTP", StringComparison.OrdinalIgnoreCase))
-            {
-                owner = "nzgamer41";
-                repo = component;
-            }
-
             try
             {
-                // 1) Get full releases list and prefer the release whose tag_name exactly matches the component name.
-                var releasesUrl = $"https://api.github.com/repos/{owner}/{repo}/releases";
-                var resp = await _httpClient.GetAsync(releasesUrl);
-                if (!resp.IsSuccessStatusCode)
-                    return null;
+                using var response = await _httpClient.GetAsync(
+                    $"{UpdatesApiBaseUrl}/components");
+                response.EnsureSuccessStatusCode();
 
-                var listJson = await resp.Content.ReadAsStringAsync();
-                using var listDoc = JsonDocument.Parse(listJson);
-                var root = listDoc.RootElement;
-                if (root.ValueKind != JsonValueKind.Array) return null;
+                var json = await response.Content.ReadAsStringAsync();
+                using var document = JsonDocument.Parse(json);
+                var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException("The update service returned an invalid component list.");
 
-                // First pass: find release with tag_name == component (case-insensitive)
-                foreach (var release in root.EnumerateArray())
+                foreach (var entry in root.EnumerateArray())
                 {
-                    if (!release.TryGetProperty("tag_name", out var tagEl)) continue;
-                    var tag = tagEl.GetString() ?? "";
-                    if (!string.Equals(tag, component, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!entry.TryGetProperty("component", out var componentElement))
+                        continue;
 
-                    if (release.TryGetProperty("assets", out var assets) && assets.GetArrayLength() > 0)
+                    var component = componentElement.GetString();
+                    if (string.IsNullOrWhiteSpace(component) ||
+                        !entry.TryGetProperty("release", out var release) ||
+                        release.ValueKind != JsonValueKind.Object ||
+                        !release.TryGetProperty("assets", out var assets) ||
+                        assets.ValueKind != JsonValueKind.Array ||
+                        assets.GetArrayLength() == 0)
                     {
-                        var asset = SelectBestAsset(assets);
-                        if (asset.HasValue)
-                        {
-                            var assetEl = asset.Value;
-                            var assetUrl = assetEl.GetProperty("browser_download_url").GetString() ?? "";
-                            var version = GetVersionFromRelease(release, assetEl, component);
-                            var core = new CoreItem
-                            {
-                                Name = component,
-                                DownloadUrl = assetUrl,
-                                Version = version
-                            };
-                            if (string.Equals(component, "TeknoParrotUi", StringComparison.OrdinalIgnoreCase) || string.Equals(component, "TeknoParrotUI", StringComparison.OrdinalIgnoreCase))
-                                core.IsRequired = true;
-                            return core;
-                        }
+                        continue;
                     }
-                }
 
-                // 2) No matching-tag release — try the releases/latest endpoint
-                var latestUrl = $"https://api.github.com/repos/{owner}/{repo}/releases/latest";
-                resp = await _httpClient.GetAsync(latestUrl);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var latestJson = await resp.Content.ReadAsStringAsync();
-                    using var latestDoc = JsonDocument.Parse(latestJson);
-                    var latestRelease = latestDoc.RootElement;
-                    if (latestRelease.TryGetProperty("assets", out var latestAssets) && latestAssets.GetArrayLength() > 0)
+                    var asset = SelectBestAsset(assets);
+                    if (!asset.HasValue ||
+                        !asset.Value.TryGetProperty("browser_download_url", out var urlElement))
                     {
-                        var asset = SelectBestAsset(latestAssets);
-                        if (asset.HasValue)
-                        {
-                            var assetEl = asset.Value;
-                            var assetUrl = assetEl.GetProperty("browser_download_url").GetString() ?? "";
-                            var version = GetVersionFromRelease(latestRelease, assetEl, component);
-                            var core = new CoreItem
-                            {
-                                Name = component,
-                                DownloadUrl = assetUrl,
-                                Version = version
-                            };
-                            if (string.Equals(component, "TeknoParrotUi", StringComparison.OrdinalIgnoreCase) || string.Equals(component, "TeknoParrotUI", StringComparison.OrdinalIgnoreCase))
-                                core.IsRequired = true;
-                            return core;
-                        }
+                        continue;
                     }
-                }
 
-                // 3) Final fallback: pick the first release from the list which has usable assets
-                foreach (var release in root.EnumerateArray())
-                {
-                    if (!release.TryGetProperty("assets", out var assets2) || assets2.GetArrayLength() == 0) continue;
-                    var asset2 = SelectBestAsset(assets2);
-                    if (!asset2.HasValue) continue;
-                    var assetEl2 = asset2.Value;
-                    var assetUrl2 = assetEl2.GetProperty("browser_download_url").GetString();
-                    var version2 = GetVersionFromRelease(release, assetEl2, component);
-                    var core2 = new CoreItem
+                    var downloadUrl = urlElement.GetString();
+                    if (string.IsNullOrWhiteSpace(downloadUrl))
+                        continue;
+
+                    var core = new CoreItem
                     {
                         Name = component,
-                        DownloadUrl = assetUrl2 ?? "",
-                        Version = version2
+                        DownloadUrl = downloadUrl,
+                        Version = GetVersionFromRelease(release, asset.Value, component),
+                        IsRequired = string.Equals(
+                            component,
+                            "TeknoParrotUI",
+                            StringComparison.OrdinalIgnoreCase)
                     };
-                    if (string.Equals(component, "TeknoParrotUi", StringComparison.OrdinalIgnoreCase) || string.Equals(component, "TeknoParrotUI", StringComparison.OrdinalIgnoreCase))
-                        core2.IsRequired = true;
-                    return core2;
+                    _cores.Add(core);
                 }
+
+                StatusText.Text = _cores.Count == root.GetArrayLength()
+                    ? $"Loaded {_cores.Count} cores from TeknoParrot."
+                    : $"Loaded {_cores.Count} of {root.GetArrayLength()} cores from TeknoParrot.";
+                await SaveCacheAsync();
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"Error fetching releases for {component}: {ex}");
+                Debug.WriteLine($"Error fetching updates from TeknoParrot.com: {ex}");
+                StatusText.Text = "Unable to load cores from the TeknoParrot update service.";
             }
-
-            return null;
         }
 
         // Attempt to derive a clean version string from release/tag/name/asset.

@@ -11,7 +11,7 @@ install .NET 8 separately.
 ## Compiling
 
 Contributors need the .NET 8 SDK or a compatible version of Visual Studio 2022.
-To create the same self-contained executable produced by GitHub Actions, run:
+To create a self-contained executable for signing on the build server, run:
 
 ```powershell
 dotnet publish .\TPBootstrapper\TPBootstrapper.csproj -c Release -r win-x64 --self-contained true

@@ -17,12 +17,6 @@ namespace TPBootstrapper
         public bool opensource { get; set; } = true;
         // if set, the updater will extract the files into this folder rather than the name folder
         public string folderOverride { get; set; }
-        // if set, it will grab the update from a specific github user's account, if not set it'll use teknogods
-        public string userName { get; set; }
-        public string fullUrl
-        {
-            get { return "https://github.com/" + (!string.IsNullOrEmpty(userName) ? userName : "teknogods") + "/" + (!string.IsNullOrEmpty(reponame) ? reponame : name) + "/"; }
-        }
         // if set, this will write the version to a text file when extracted then refer to that when checking.
         public bool manualVersion { get; set; } = false;
         // local version number

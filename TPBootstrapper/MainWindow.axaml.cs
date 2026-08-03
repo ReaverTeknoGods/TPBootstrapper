@@ -13,7 +13,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Text; // added
 using System.IO.Compression; // added for zip extraction
-using AutoUpdaterDotNET;
 
 
 namespace TPBootstrapper
@@ -43,17 +42,8 @@ namespace TPBootstrapper
             {
                 await ShowMessage("The TeknoParrot update service is currently unavailable.");
             }
-            checkForInstallUpdate();
-
             await LoadCacheAsync();
             await RefreshCoresAsync();
-        }
-
-        private void checkForInstallUpdate()
-        {
-                        //TODO: use autoupdater .net thing later
-            //https://github.com/nzgamer41/TPBootstrapper/releases/latest/download/autoupdate.xml
-            AutoUpdater.Start("https://github.com/nzgamer41/TPBootstrapper/releases/latest/download/autoupdate.xml");
         }
 
         private async Task<bool> CheckUpdateServiceAsync()

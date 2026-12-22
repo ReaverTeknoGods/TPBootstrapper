@@ -1,573 +1,514 @@
-using Avalonia.Controls;
-using Avalonia.Interactivity;
-using System;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.IO;
-using System.Net.Http;
-using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Diagnostics;
-using System.Linq;
-using System.Text; // added
-using System.IO.Compression; // added for zip extraction
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 
+namespace TPBootstrapper;
 
-namespace TPBootstrapper
+public partial class MainWindow : Window
 {
-    public partial class MainWindow : Window
+    private static readonly HttpClient Http = new()
     {
-        private const string UpdatesApiBaseUrl = "https://teknoparrot.com/api/updates";
-        private readonly ObservableCollection<CoreItem> _cores = new ObservableCollection<CoreItem>();
-        private readonly HttpClient _httpClient = new HttpClient();
-        private readonly string CacheFile;
-        private string downloadDir = Directory.GetCurrentDirectory();
+        Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 8 * 1024 * 1024,
+        DefaultRequestHeaders = { { "User-Agent", "TeknoParrotInstaller/2.0" } }
+    };
+    private static readonly PackageDelivery DefaultDelivery = new(Http, Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TeknoParrot", "InstallerDownloads"));
+    private readonly PackageDelivery _delivery;
+    private readonly Func<string, Task<string?>> _pickFolder;
+    private readonly string? _localAppData;
+    private WindowsCatalog? _catalog;
+    private InstallTarget? _target;
+    // The selected action restricts the operation, even if the folder changes.
+    private InstallKind? _requested;
+    private CancellationTokenSource? _running;
+    private string? _stage;
+    private UpgradeReview? _review;
+    private RecoveryState? _recovery;
+    private RecoveryState? _restore;
+    private bool _closeRequested;
+    private bool _picking;
+    private string? _completion;
+    private FileStamp? _installedLauncher;
 
+    public MainWindow() : this(Array.Empty<string>()) { }
 
-        public MainWindow()
+    internal MainWindow(string[] args, PackageDelivery? delivery = null, Func<string, Task<string?>>? pickFolder = null,
+        string? localAppData = null)
+    {
+        _localAppData = localAppData;
+        _delivery = delivery ?? DefaultDelivery;
+        _pickFolder = pickFolder ?? PickFolderAsync;
+        InitializeComponent();
+        Closing += (_, e) =>
         {
-            InitializeComponent();
-            CoresListBox.ItemsSource = _cores;
-            CacheFile = Path.Combine(Directory.GetCurrentDirectory(), "tpcache.json");
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("TeknoParrotInstaller/2.0 (compat)");
-            InstallDirTextBox.Text = downloadDir;
-            _ = InitializeAsync();
-        }
-
-        private async Task InitializeAsync()
-        {
-            if (!await CheckUpdateServiceAsync())
+            if (_running != null)
             {
-                await ShowMessage("The TeknoParrot update service is currently unavailable.");
+                e.Cancel = true;
+                _closeRequested = true;
+                _running.Cancel();
+                StatusText.Text = "Waiting for a safe stopping point…";
             }
-            await LoadCacheAsync();
-            await RefreshCoresAsync();
-        }
-
-        private async Task<bool> CheckUpdateServiceAsync()
+            else DiscardReview();
+        };
+        KeyDown += (_, e) =>
         {
+            if (e.Key != Key.Escape || _picking) return;
+            if (_running != null) _running.Cancel();
+            else if (ReviewPanel.IsVisible) CancelReview();
+            else if (_requested != null) ShowChoices();
+            else Close();
+            e.Handled = true;
+        };
+        try
+        {
+            if (InstallTarget.FromArguments(args) is string root)
+            {
+                SelectFolder(InstallKind.Classic, root);
+                Opened += async (_, _) => await RunAsync(token => RefreshAsync(token));
+            }
+        }
+        catch (ArgumentException ex) { StatusText.Text = ex.Message; }
+        UpdateButtons();
+    }
+
+    private static string FolderPrompt(InstallKind kind) => kind switch
+    {
+        InstallKind.Empty => "Choose an empty folder for TeknoParrot UI 2.0",
+        InstallKind.Classic => "Choose the folder containing TeknoParrot UI 1.0",
+        _ => "Choose the folder where TeknoParrot was installed"
+    };
+
+    private async Task<string?> PickFolderAsync(string title)
+    {
+        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = title });
+        using var folder = folders.FirstOrDefault();
+        return folder?.TryGetLocalPath();
+    }
+
+    private async Task BrowseAsync(InstallKind kind)
+    {
+        if (_picking || _running != null || ReviewPanel.IsVisible) return;
+        string? path;
+        _picking = true;
+        try
+        {
+            path = await _pickFolder(FolderPrompt(kind));
+        }
+        catch (Exception ex) { StatusText.Text = ex.Message; return; }
+        finally { _picking = false; }
+        if (path == null || !IsVisible) return;
+        SelectFolder(kind, path);
+        await RunAsync(token => RefreshAsync(token, preferLocal: true));
+    }
+
+    private void ResetFolder()
+    {
+        _target = null;
+        _completion = null;
+        _catalog = null;
+        _recovery = null;
+        _installedLauncher = null;
+        Modules.ItemsSource = null;
+        TargetText.Text = DetailsText.Text = ReportText.Text = StatusText.Text = "";
+        Pages.ScrollToHome();
+    }
+
+    private void SelectFolder(InstallKind kind, string root)
+    {
+        ResetFolder();
+        _requested = kind;
+        InstallDirTextBox.Text = root;
+    }
+
+    private void ShowChoices()
+    {
+        ResetFolder();
+        _requested = null;
+        InstallDirTextBox.Text = "";
+        UpdateButtons();
+    }
+
+    private void Inspect()
+    {
+        _target = null;
+        _recovery = null;
+        TargetText.Text = DetailsText.Text = "";
+        if (_requested == null || string.IsNullOrWhiteSpace(InstallDirTextBox.Text)) return;
+        var target = InstallTarget.Inspect(InstallDirTextBox.Text, localAppData: _localAppData);
+        if (_requested == InstallKind.Modern)
+        {
+            var state = LauncherUpgrade.Open(target.Root, _localAppData).State();
+            if (state.Pending != null || state.Classic != null) _recovery = state;
+        }
+        _target = target;
+        TargetText.Text = target.Kind switch
+        {
+            InstallKind.Classic or InstallKind.Modern => $"TeknoParrot UI {target.Version} installed",
+            InstallKind.Empty => "Empty folder",
+            InstallKind.Resume => "Installation unfinished",
+            InstallKind.Interrupted => "Installation interrupted",
+            _ when _recovery != null => "A local backup is available",
+            _ when _requested == InstallKind.Empty => "This folder already contains files",
+            _ => "No complete TeknoParrot installation found here"
+        };
+        DetailsText.Text = target.Kind switch
+        {
+            _ when _completion != null && _catalog == null => "Your previous files are back in place. You can close the installer.",
+            InstallKind.Modern when _completion != null && _installedLauncher == null => "Check your controls in TeknoParrot UI 2.0 before playing.",
+            InstallKind.Modern when _completion != null => "You can open TeknoParrot now or add optional components below.",
+            InstallKind.Classic when _requested == target.Kind => "Close TeknoParrot and any running games. You can review the backup and controls before switching to 2.0.",
+            InstallKind.Modern when _requested == target.Kind => "Repair or update the launcher without replacing your settings or emulator modules.",
+            InstallKind.Empty when _requested == target.Kind => "Install the launcher here. You can add optional components afterwards.",
+            InstallKind.Resume when _requested == InstallKind.Empty => "Resume with the same package. Files already installed will be checked and kept.",
+            InstallKind.Resume => "Go back and choose Install to finish installing the launcher.",
+            _ when _recovery != null => "You can restore this installation from its local backup.",
+            InstallKind.Interrupted when _requested == InstallKind.Modern => "No backup was found for this Windows account. Check the original folder and account.",
+            InstallKind.Interrupted => "Go back and select Repair / Restore to recover this installation.",
+            InstallKind.Classic => "To move this installation to 2.0, go back and select Upgrade from TeknoParrot UI 1.0.",
+            InstallKind.Modern => "To update this installation, go back and select Repair / Restore.",
+            _ => FolderPrompt(_requested.Value) + ". Existing files will stay in place."
+        };
+    }
+
+    private bool MatchesAction => _target != null &&
+        (_target.Kind == _requested || (_requested == InstallKind.Empty && _target.IsFresh));
+
+    private void UpdateButtons()
+    {
+        bool idle = _running == null, reviewing = ReviewPanel.IsVisible;
+        bool modern = _target?.Kind == InstallKind.Modern && MatchesAction;
+        ChoicesPanel.IsVisible = _requested == null;
+        ActionPanel.IsVisible = _requested != null;
+        ActionTitle.Text = _completion ?? _requested switch
+        {
+            InstallKind.Empty => "Install TeknoParrot UI 2.0",
+            InstallKind.Classic => "Upgrade from TeknoParrot UI 1.0",
+            _ => "Repair / Restore"
+        };
+        FolderPanel.IsVisible = SetupPanel.IsVisible = !reviewing;
+        FolderPanel.IsEnabled = SetupPanel.IsEnabled = ReviewPanel.IsEnabled = idle;
+        CancelBtn.IsVisible = Progress.IsVisible = !idle;
+        RestoreBtn.IsVisible = _recovery != null;
+        LaunchBtn.IsVisible = modern && _installedLauncher != null;
+        BrowseBtn.IsVisible = RefreshBtn.IsVisible = _completion == null;
+        PrimaryBtn.IsVisible = MatchesAction && _catalog != null && _completion == null;
+        PrimaryBtn.IsEnabled = _catalog != null && (!modern || _target!.Version <= _catalog.LauncherPackage.Version);
+        PrimaryBtn.Content = _requested switch
+        {
+            InstallKind.Classic => "Prepare upgrade",
+            InstallKind.Modern => "Review repair or update",
+            _ => _target?.Kind == InstallKind.Resume ? "Resume installation" : "Install launcher"
+        };
+        RefreshBtn.Content = modern && _recovery != null && _catalog == null ? "Check for repair" : "Refresh";
+        ModulePanel.IsVisible = modern && _catalog?.Modules.Count > 0;
+        AddBtn.IsEnabled = Modules.SelectedItem is CoreItem;
+    }
+
+    private async Task RunAsync(Func<CancellationToken, Task> action)
+    {
+        if (_running != null) return;
+        using var operation = _running = new CancellationTokenSource();
+        UpdateButtons();
+        Progress.Value = 0;
+        Progress.IsIndeterminate = true;
+        try { await action(operation.Token); }
+        catch (OperationCanceledException)
+        {
+            StatusText.Text = operation.IsCancellationRequested ? "Cancelled. You can retry when ready." : "Download timed out. Retry to resume.";
+        }
+        catch (HttpRequestException)
+        {
+            StatusText.Text = "The update service is unavailable. Select Refresh to try again.";
+        }
+        catch (Exception ex) { StatusText.Text = ex.Message; }
+        finally
+        {
+            Progress.IsIndeterminate = false;
+            _running = null;
+            try { if (!ReviewPanel.IsVisible) Inspect(); }
+            catch (Exception ex) { StatusText.Text = ex.Message; }
+            UpdateButtons();
+            if (_closeRequested) Close();
+        }
+    }
+
+    private async Task RefreshAsync(CancellationToken token, bool preferLocal = false)
+    {
+        _catalog = null;
+        _installedLauncher = null;
+        Modules.ItemsSource = null;
+        ReportText.Text = "";
+        Inspect();
+        StatusText.Text = "";
+        if (!MatchesAction) return;
+        // Restoring a backup must never wait for a network timeout.
+        if (preferLocal && _recovery != null)
+        {
+            StatusText.Text = "A local backup is available. Choose Check for repair to look for an update online.";
+            return;
+        }
+        StatusText.Text = "Checking the Windows update service…";
+        var catalog = await _delivery.CatalogAsync(token);
+        if (_target!.IsFresh) _target.RequirePackage(catalog.LauncherPackage);
+        if (_target.Kind == InstallKind.Classic) await _delivery.CheckApprovalAsync(catalog.LauncherPackage, token);
+        _catalog = catalog;
+        Modules.ItemsSource = catalog.Modules;
+        if (_target.Kind != InstallKind.Classic && catalog.Unavailable.Count > 0)
+            ReportText.Text = "Not available as verified Windows packages • " + string.Join(", ", catalog.Unavailable);
+        StatusText.Text = _target.Version > catalog.LauncherPackage.Version
+            ? "The installed launcher is newer than the available package. Downgrades are disabled."
+            : catalog.LauncherPackage.ToString();
+    }
+
+    private async void Install_Click(object? sender, RoutedEventArgs e) => await BrowseAsync(InstallKind.Empty);
+    private async void Upgrade_Click(object? sender, RoutedEventArgs e) => await BrowseAsync(InstallKind.Classic);
+    private async void Repair_Click(object? sender, RoutedEventArgs e) => await BrowseAsync(InstallKind.Modern);
+    private async void Browse_Click(object? sender, RoutedEventArgs e) => await BrowseAsync(_requested!.Value);
+    private void Home_Click(object? sender, RoutedEventArgs e) => ShowChoices();
+    private async void Refresh_Click(object? sender, RoutedEventArgs e) => await RunAsync(token => RefreshAsync(token));
+    private void Cancel_Click(object? sender, RoutedEventArgs e) => _running?.Cancel();
+    private void SelectionChanged_Module(object? sender, SelectionChangedEventArgs e) => AddBtn.IsEnabled = Modules.SelectedItem is CoreItem;
+
+    private async void Prepare_Click(object? sender, RoutedEventArgs e) => await RunAsync(async token =>
+    {
+        if (!MatchesAction || _catalog == null || ReviewPanel.IsVisible) return;
+        var target = _target!;
+        var item = _catalog.LauncherPackage;
+        bool migrate = target.Kind == InstallKind.Classic;
+        target.RequireUnchanged(localAppData: _localAppData);
+        target.RequirePackage(item);
+        if (target.IsFresh)
+        {
+            await InstallFreshAsync(target, item, token);
+            return;
+        }
+        if (migrate) await _delivery.CheckApprovalAsync(item, token);
+        StatusText.Text = "Downloading and verifying the Windows launcher…";
+        _stage = LauncherUpgrade.CreateStage(target.Root);
+        try
+        {
+            await ExtractAsync(item, _stage, token);
+            target.RequireUnchanged(_stage, _localAppData);
+            Progress.IsIndeterminate = true;
+            StatusText.Text = migrate ? "Backing up files and reviewing controls. This may take several minutes…" : "Checking launcher files and disk space…";
+            var review = await LauncherUpgrade.PrepareAsync(LauncherUpgrade.Open(target.Root, _localAppData),
+                _stage, item.Version.ToString(), migrate, token);
+            token.ThrowIfCancellationRequested();
+            _review = review;
+            ReviewTitle.Text = migrate ? "Review your upgrade" : "Review launcher repair or update";
+            ReviewText.Text = $"Source   {target.Version}   →   {item.Version}\n" +
+                $"Destination   {target.Root}\nSpace required   {review.RequiredBytes / 1048576d:N1} MB\n" +
+                (string.IsNullOrEmpty(review.BackupPath) ? "" : $"Local backup   {review.BackupPath}\n") +
+                (migrate ? $"\nThe backup protects launcher files, profiles and settings. Games and emulator modules stay in place.\n\n" +
+                    $"{review.Profiles} profiles   •   {review.Converted} converted   •   {review.Existing} already configured\n" +
+                    $"{review.Pending} need a device   •   {review.Inactive} inactive   •   {review.Unsupported} unsupported   •   {review.Invalid} invalid\n" +
+                    "Test each device in 2.0 before playing. See Controller review.txt in the backup for the full report.\n" : "") +
+                string.Join("\n", review.Warnings.Take(12)) +
+                (review.Warnings.Length > 12 ? $"\n{review.Warnings.Length - 12} more items in the report." : "");
+            ConsentText.Text = migrate ? "I have reviewed the backup and any controls that need setup." : "Install these launcher files in the selected folder.";
+            ConfirmBtn.Content = migrate ? "Switch to 2.0" : "Repair or update";
+            Consent.IsChecked = false;
+            Pages.ScrollToHome();
+            ReviewPanel.IsVisible = true;
+            StatusText.Text = "Review before continuing. Cancelling keeps the current launcher.";
+        }
+        catch { DiscardReview(); throw; }
+    });
+
+    private async Task InstallFreshAsync(InstallTarget target, CoreItem item, CancellationToken token)
+    {
+        StatusText.Text = "Starting download…";
+        var progress = TrackProgress();
+        _installedLauncher = await Task.Run(async () =>
+        {
+            var stage = LauncherUpgrade.CreateStage(target.Root);
             try
             {
-                using var resp = await _httpClient.GetAsync(
-                    $"{UpdatesApiBaseUrl}/status",
-                    HttpCompletionOption.ResponseHeadersRead);
-                return resp.IsSuccessStatusCode;
+                var payload = await _delivery.ExtractAsync(item, stage, progress, token);
+                return FreshInstall.Install(target, item, stage, payload, progress, token, _localAppData);
             }
-            catch
-            {
-                return false;
-            }
-        }
+            finally { LauncherUpgrade.DiscardStage(stage); }
+        }, token);
+        _completion = "Installation complete";
+        _requested = InstallKind.Modern;
+        StatusText.Text = $"TeknoParrot UI {item.Version} installed.";
+        Pages.ScrollToHome();
+    }
 
-        private async Task LoadCacheAsync()
+    private IProgress<PackageProgress> TrackProgress()
+    {
+        var operation = _running;
+        Progress.Value = 0;
+        Progress.IsIndeterminate = false;
+        return new Progress<PackageProgress>(step =>
         {
+            if (_running != operation || _closeRequested || step.Total <= 0) return;
+            Progress.Value = 100d * step.Completed / step.Total;
+            string amount = step.Bytes
+                ? $"{step.Completed / 1048576d:N1} / {step.Total / 1048576d:N1} MB"
+                : $"{step.Completed:N0} / {step.Total:N0}";
+            StatusText.Text = $"{step.Phase}   {amount}   ({(int)Progress.Value}%)";
+        });
+    }
+
+    private Task ExtractAsync(CoreItem item, string stage, CancellationToken token)
+    {
+        var progress = TrackProgress();
+        return Task.Run(() => _delivery.ExtractAsync(item, stage, progress, token), token);
+    }
+
+    private void Restore_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_target == null || _recovery == null || ReviewPanel.IsVisible) return;
+        _restore = _recovery;
+        var point = _restore.Pending ?? _restore.Classic!;
+        ReviewTitle.Text = _restore.Pending != null ? "Undo the interrupted installation" : "Restore TeknoParrot UI 1.0";
+        ReviewText.Text = $"Installation   {_target.Root}\nLocal backup   {point.BackupName}\n\n" +
+            "Close TeknoParrot and all games. The installer will verify the backup and save your current files before restoring the previous launcher and settings.";
+        Pages.ScrollToHome();
+        ConsentText.Text = "I understand the effect on my current settings.";
+        ConfirmBtn.Content = "Restore backup";
+        Consent.IsChecked = false;
+        ReviewPanel.IsVisible = true;
+        StatusText.Text = "Recovery works without an internet connection.";
+        UpdateButtons();
+    }
+
+    private async void Confirm_Click(object? sender, RoutedEventArgs e)
+    {
+        if (Consent.IsChecked != true || !ReviewPanel.IsVisible || _target == null) return;
+        await RunAsync(async token =>
+        {
+            var target = _target!;
+            _installedLauncher = null;
+            Progress.IsIndeterminate = true;
+            bool migrate = target.Kind == InstallKind.Classic;
+            bool restoring = _restore != null;
             try
             {
-                if (File.Exists(CacheFile))
+                if (_restore != null)
                 {
-                    var json = await File.ReadAllTextAsync(CacheFile);
-                    var cached = JsonSerializer.Deserialize<List<CoreItem>>(json);
-                    if (cached != null)
-                    {
-                        foreach (var c in cached)
-                        {
-                            // we'll preserve installed flags in cache but full refresh still occurs
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // ignore cache errors
-            }
-        }
-
-        private async Task SaveCacheAsync()
-        {
-            try
-            {
-                var json = JsonSerializer.Serialize(_cores);
-                await File.WriteAllTextAsync(CacheFile, json);
-            }
-            catch
-            {
-                // ignore
-            }
-        }
-
-        private async void BrowseBtn_Click(object? sender, RoutedEventArgs e)
-        {
-            var dlg = new OpenFolderDialog();
-            var result = await dlg.ShowAsync(this);
-            if (!string.IsNullOrWhiteSpace(result))
-            {
-                downloadDir = result;
-                InstallDirTextBox.Text = downloadDir;
-            }
-        }
-
-        private async void RefreshBtn_Click(object? sender, RoutedEventArgs e)
-        {
-            await RefreshCoresAsync();
-        }
-
-        private async Task RefreshCoresAsync()
-        {
-            StatusText.Text = "Refreshing core list...";
-            _cores.Clear();
-
-            try
-            {
-                using var response = await _httpClient.GetAsync(
-                    $"{UpdatesApiBaseUrl}/components");
-                response.EnsureSuccessStatusCode();
-
-                var json = await response.Content.ReadAsStringAsync();
-                using var document = JsonDocument.Parse(json);
-                var root = document.RootElement;
-                if (root.ValueKind != JsonValueKind.Array)
-                    throw new InvalidDataException("The update service returned an invalid component list.");
-
-                foreach (var entry in root.EnumerateArray())
-                {
-                    if (!entry.TryGetProperty("component", out var componentElement))
-                        continue;
-
-                    var component = componentElement.GetString();
-                    if (string.IsNullOrWhiteSpace(component) ||
-                        !entry.TryGetProperty("release", out var release) ||
-                        release.ValueKind != JsonValueKind.Object ||
-                        !release.TryGetProperty("assets", out var assets) ||
-                        assets.ValueKind != JsonValueKind.Array ||
-                        assets.GetArrayLength() == 0)
-                    {
-                        continue;
-                    }
-
-                    var asset = SelectBestAsset(assets);
-                    if (!asset.HasValue ||
-                        !asset.Value.TryGetProperty("browser_download_url", out var urlElement))
-                    {
-                        continue;
-                    }
-
-                    var downloadUrl = urlElement.GetString();
-                    if (string.IsNullOrWhiteSpace(downloadUrl))
-                        continue;
-
-                    var core = new CoreItem
-                    {
-                        Name = component,
-                        DownloadUrl = downloadUrl,
-                        Version = GetVersionFromRelease(release, asset.Value, component),
-                        IsRequired = string.Equals(
-                            component,
-                            "TeknoParrotUI",
-                            StringComparison.OrdinalIgnoreCase)
-                    };
-                    _cores.Add(core);
-                }
-
-                StatusText.Text = _cores.Count == root.GetArrayLength()
-                    ? $"Loaded {_cores.Count} cores from TeknoParrot."
-                    : $"Loaded {_cores.Count} of {root.GetArrayLength()} cores from TeknoParrot.";
-                await SaveCacheAsync();
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"Error fetching updates from TeknoParrot.com: {ex}");
-                StatusText.Text = "Unable to load cores from the TeknoParrot update service.";
-            }
-        }
-
-        // Attempt to derive a clean version string from release/tag/name/asset.
-        private static string GetVersionFromRelease(JsonElement release, JsonElement? assetElement, string component)
-        {
-            // Try to find a numeric version in tag_name, then release name, then asset name.
-            // We prefer numeric-only version substrings (e.g. 1.0.0.5) and return them as "vX.X.X..."
-            string tagString = null;
-            string nameString = null;
-            string assetNameString = null;
-
-            if (release.TryGetProperty("tag_name", out var tagEl))
-                tagString = tagEl.GetString();
-            if (release.TryGetProperty("name", out var nameEl))
-                nameString = nameEl.GetString();
-            if (assetElement.HasValue && assetElement.Value.TryGetProperty("name", out var assetNameEl))
-                assetNameString = assetNameEl.GetString();
-
-            // check tag first
-            var v = ExtractVersionFromString(tagString);
-            if (!string.IsNullOrEmpty(v))
-                return v;
-
-            // then release name
-            v = ExtractVersionFromString(nameString);
-            if (!string.IsNullOrEmpty(v))
-                return v;
-
-            // then asset name
-            v = ExtractVersionFromString(assetNameString);
-            if (!string.IsNullOrEmpty(v))
-                return v;
-
-            // no numeric version found — attempt to clean tag/name/asset by removing component text and returning remainder
-            string[] candidates = new[] { tagString, nameString, assetNameString };
-            foreach (var cand in candidates)
-            {
-                if (string.IsNullOrEmpty(cand)) continue;
-                try
-                {
-                    var cleaned = Regex.Replace(cand, Regex.Escape(component), "", RegexOptions.IgnoreCase).Trim('_', '-', ' ', 'v', 'V');
-                    if (!string.IsNullOrEmpty(cleaned))
-                    {
-                        if (Regex.IsMatch(cleaned, @"^\d"))
-                            return "v" + cleaned;
-                        return cleaned;
-                    }
-                }
-                catch { }
-            }
-
-            // final fallback: return component name (should be rare)
-            return component;
-        }
-
-        // Finds the first version-like substring (e.g. 1.2.3 or 1.2.3.4). Returns null if none found.
-        private static string ExtractVersionFromString(string input)
-        {
-            if (string.IsNullOrEmpty(input)) return null;
-            // Replace underscores with dots to handle patterns like RPCS3_1.0.0.5
-            var normalized = input.Replace('_', '.');
-            // match sequences like 1.0.0 or 1.0.0.5, optionally prefixed with 'v'
-            var m = Regex.Match(normalized, @"v?(\d+(?:\.\d+){1,})", RegexOptions.IgnoreCase);
-            if (m.Success)
-            {
-                // return capture group without 'v'
-                var grp = m.Groups[1].Value;
-                return grp;
-            }
-            return null;
-        }
-
-        // Helper: choose the best asset from the assets array
-        private static JsonElement? SelectBestAsset(JsonElement assets)
-        {
-            JsonElement? first = null;
-            foreach (var asset in assets.EnumerateArray())
-            {
-                var name = asset.GetProperty("name").GetString() ?? "";
-                if (first == null) first = asset;
-                // prefer zip/7z first, then exe/msi, then dll, else first
-                var lower = name.ToLowerInvariant();
-                if (lower.EndsWith(".zip") || lower.EndsWith(".7z"))
-                    return asset;
-                if (lower.EndsWith(".exe") || lower.EndsWith(".msi"))
-                    return asset;
-                if (lower.EndsWith(".dll"))
-                    return asset;
-            }
-            return first;
-        }
-
-        private void CoresListBox_SelectionChanged(object? sender, SelectionChangedEventArgs e)
-        {
-            var idx = CoresListBox.SelectedIndex;
-            if (idx >= 0 && idx < _cores.Count)
-            {
-                var selected = _cores[idx];
-                SelectedProgress.Value = selected.Progress;
-                DownloadSelectedBtn.IsEnabled = true;
-            }
-            else
-            {
-                DownloadSelectedBtn.IsEnabled = false;
-            }
-        }
-
-        private async void DownloadSelectedBtn_Click(object? sender, RoutedEventArgs e)
-        {
-            var idx = CoresListBox.SelectedIndex;
-            if (idx < 0) return;
-
-            var core = _cores[idx];
-            await DownloadCoreAsync(core);
-        }
-
-        private async void FullInstallBtn_Click(object? sender, RoutedEventArgs e)
-        {
-            FullInstallBtn.IsEnabled = false;
-            StatusText.Text = "Downloading all cores...";
-            foreach (var c in _cores)
-            {
-                await DownloadCoreAsync(c);
-            }
-
-            StatusText.Text = "All downloads completed.";
-
-            // After full install, attempt to launch TeknoParrotUi.exe from install dir, then close this window
-            try
-            {
-                var exePath = Path.Combine(downloadDir, "TeknoParrotUi.exe");
-                if (!File.Exists(exePath))
-                    exePath = Path.Combine(downloadDir, "TeknoParrotUI.exe"); // try alternate casing
-
-                if (File.Exists(exePath))
-                {
-                    var psi = new ProcessStartInfo(exePath) { UseShellExecute = true };
-                    Process.Start(psi);
-                }
-            }
-            catch
-            {
-                // non-fatal; ignore launch errors
-            }
-
-            // close installer
-            try
-            {
-                this.Close();
-            }
-            catch
-            {
-                // best-effort
-            }
-        }
-
-        private async Task DownloadCoreAsync(CoreItem core)
-        {
-            if (string.IsNullOrWhiteSpace(core.DownloadUrl))
-            {
-                StatusText.Text = $"No download URL for {core.Name}";
-                return;
-            }
-
-            var destFile = Path.Combine(downloadDir, Path.GetFileName(new Uri(core.DownloadUrl).LocalPath));
-            StatusText.Text = $"Downloading {core.Name} to {destFile}...";
-
-            // Single progress instance shared between download and extraction
-            IProgress<double> progress = new Progress<double>(p =>
-            {
-                // always update core progress and visible progress bar
-                core.Progress = p;
-                SelectedProgress.Value = p;
-                // show a concise status with percent
-                try
-                {
-                    var percentText = Math.Round(p, 0);
-                    StatusText.Text = $"{core.Name}: {percentText}%";
-                }
-                catch { /* ignore UI update errors */ }
-            });
-
-            try
-            {
-                // download (reports to progress)
-                await DownloadFileAsync(core.DownloadUrl, destFile, progress, CancellationToken.None);
-
-                // determine component metadata if available
-                var uc = UpdaterRegistry.components.FirstOrDefault(x => string.Equals(x.name, core.Name, StringComparison.OrdinalIgnoreCase));
-
-                // Determine extraction target:
-                // TeknoParrotUI -> install root
-                // else -> folderOverride or per-component folder
-                string extractTarget;
-                if (string.Equals(core.Name, "TeknoParrotUi", StringComparison.OrdinalIgnoreCase) || string.Equals(core.Name, "TeknoParrotUI", StringComparison.OrdinalIgnoreCase))
-                {
-                    extractTarget = downloadDir;
-                }
-                else if (uc != null && !string.IsNullOrEmpty(uc.folderOverride))
-                {
-                    extractTarget = Path.Combine(downloadDir, uc.folderOverride);
+                    StatusText.Text = "Verifying the backup and restoring the installation…";
+                    var expected = _restore;
+                    await Task.Run(() => LauncherUpgrade.Open(target.Root, _localAppData).Restore(expected, token), token);
+                    _catalog = null;
+                    Modules.ItemsSource = null;
+                    ReportText.Text = "";
+                    _completion = "Backup restored";
+                    StatusText.Text = "Backup restored. A separate copy of your later edits was saved.";
                 }
                 else
                 {
-                    extractTarget = Path.Combine(downloadDir, core.Name);
+                    var item = _catalog!.LauncherPackage;
+                    target.RequireUnchanged(_stage, _localAppData);
+                    if (migrate) await _delivery.CheckApprovalAsync(item, token);
+                    target.RequirePackage(item);
+                    StatusText.Text = "Installing and validating launcher files…";
+                    var exe = UpgradeFiles.Stamp(UpgradeFiles.Under(_stage!, InstallTarget.LauncherFile));
+                    await LauncherUpgrade.InstallAsync(_review!, token);
+                    _completion = migrate ? "Upgrade complete" : "Repair complete";
+                    _requested = InstallKind.Modern;
+                    _installedLauncher = migrate ? null : exe;
+                    StatusText.Text = $"TeknoParrot UI {item.Version} installed.";
                 }
-
-                Directory.CreateDirectory(extractTarget);
-
-                // handle zip extraction (preserve internal folders) with progress
-                if (destFile.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                if (restoring || migrate)
                 {
-                    try
-                    {
-                        using var fs = File.OpenRead(destFile);
-                        using var zip = new ZipArchive(fs, ZipArchiveMode.Read);
-
-                        // compute total uncompressed size of file entries
-                        long totalBytes = 0;
-                        foreach (var e in zip.Entries)
-                        {
-                            if (string.IsNullOrEmpty(e.Name)) continue;
-                            try { totalBytes += e.Length; } catch { }
-                        }
-
-                        long extractedBytes = 0;
-                        var extractTargetFull = Path.GetFullPath(extractTarget).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-
-                        foreach (var entry in zip.Entries)
-                        {
-                            var entryPath = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-                            var outPath = Path.Combine(extractTarget, entryPath);
-                            var fullOutPath = Path.GetFullPath(outPath);
-
-                            // Safety: prevent path traversal outside extract target
-                            if (!fullOutPath.StartsWith(extractTargetFull, StringComparison.OrdinalIgnoreCase))
-                                continue;
-
-                            if (string.IsNullOrEmpty(entry.Name))
-                            {
-                                Directory.CreateDirectory(fullOutPath);
-                                continue;
-                            }
-
-                            Directory.CreateDirectory(Path.GetDirectoryName(fullOutPath) ?? extractTarget);
-
-                            using var entryStream = entry.Open();
-                            using var outFile = File.Create(fullOutPath);
-
-                            // copy with progress
-                            var buffer = new byte[81920];
-                            int read;
-                            while ((read = await entryStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
-                            {
-                                await outFile.WriteAsync(buffer, 0, read);
-                                extractedBytes += read;
-                                if (totalBytes > 0)
-                                {
-                                    var percent = Math.Round((double)extractedBytes / totalBytes * 100, 2);
-                                    progress.Report(percent);
-                                }
-                            }
-                        }
-
-                        // ensure progress shows 100% after extraction
-                        progress.Report(100);
-
-                        // write manual version if requested
-                        if (uc != null && uc.manualVersion)
-                        {
-                            try { File.WriteAllText(Path.Combine(extractTarget, ".version"), core.Version ?? ""); } catch { }
-                        }
-
-                        StatusText.Text = $"Extracted {core.Name} to {extractTarget}";
-                    }
-                    catch (Exception ex)
-                    {
-                        StatusText.Text = $"Extraction failed for {core.Name}: {ex.Message}";
-                    }
-
-                    // delete archive
-                    try { File.Delete(destFile); } catch { /* non-fatal */ }
-                }
-                else
-                {
-                    // non-zip: copy/move with progress using file sizes
-                    try
-                    {
-                        var targetFile = Path.Combine(extractTarget, Path.GetFileName(destFile));
-                        using (var src = File.OpenRead(destFile))
-                        using (var dst = File.Create(targetFile))
-                        {
-                            var total = src.Length;
-                            long copied = 0;
-                            var buffer = new byte[81920];
-                            int read;
-                            while ((read = await src.ReadAsync(buffer, 0, buffer.Length)) > 0)
-                            {
-                                await dst.WriteAsync(buffer, 0, read);
-                                copied += read;
-                                if (total > 0)
-                                {
-                                    var percent = Math.Round((double)copied / total * 100, 2);
-                                    progress.Report(percent);
-                                }
-                            }
-                        }
-
-                        try { File.Delete(destFile); } catch { /* non-fatal */ }
-
-                        // manual version file
-                        if (uc != null && uc.manualVersion)
-                        {
-                            try { File.WriteAllText(Path.Combine(extractTarget, ".version"), core.Version ?? ""); } catch { }
-                        }
-
-                        progress.Report(100);
-                        destFile = Path.Combine(extractTarget, Path.GetFileName(destFile));
-                    }
-                    catch
-                    {
-                        // non-fatal
-                    }
-                }
-
-                core.IsInstalled = true;
-                core.Progress = 100;
-                StatusText.Text = $"Downloaded {core.Name}";
-                await SaveCacheAsync();
-
-                // if executable, attempt to start (mimic original behaviour)
-                if (destFile.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    try
-                    {
-                        var psi = new ProcessStartInfo(destFile) { UseShellExecute = true };
-                        Process.Start(psi);
-                    }
-                    catch
-                    {
-                        // non-fatal
-                    }
+                    try { target.SuppressReminder(restoring, _localAppData); }
+                    catch (Exception) { StatusText.Text += " The 1.0 reminder preference could not be saved."; }
                 }
             }
-            catch (Exception ex)
-            {
-                StatusText.Text = $"Download failed: {ex.Message}";
-            }
-        }
+            finally { DiscardReview(); Pages.ScrollToHome(); }
+        });
+    }
 
-        private async Task DownloadFileAsync(string url, string destinationPath, IProgress<double> progress, CancellationToken ct)
+    private void Back_Click(object? sender, RoutedEventArgs e) => CancelReview();
+
+    private void CancelReview()
+    {
+        DiscardReview();
+        StatusText.Text = "Cancelled. The current launcher was kept.";
+        try { if (!ReviewPanel.IsVisible) Inspect(); } catch (Exception ex) { StatusText.Text = ex.Message; }
+        UpdateButtons();
+    }
+
+    private void DiscardReview()
+    {
+        _restore = null;
+        Consent.IsChecked = false;
+        ReviewText.Text = "";
+        _review = null;
+        ReviewPanel.IsVisible = false;
+        if (_stage == null) return;
+        var stage = _stage;
+        _stage = null;
+        try { LauncherUpgrade.DiscardStage(stage); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            using var response = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-            response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? -1L;
-            var canReport = total != -1;
-
-            using var contentStream = await response.Content.ReadAsStreamAsync(ct);
-            Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? ".");
-            using var fileStream = File.Create(destinationPath);
-
-            var buffer = new byte[81920];
-            long totalRead = 0;
-            int read;
-            while ((read = await contentStream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
-            {
-                await fileStream.WriteAsync(buffer, 0, read, ct);
-                totalRead += read;
-                if (canReport)
-                {
-                    var percent = (int)Math.Round((double)totalRead / total * 100, 0);
-                    progress.Report(percent);
-                }
-            }
-
-            progress.Report(100);
+            ReportText.Text = "Some temporary files could not be removed from " + stage;
         }
+    }
 
-        private async Task ShowMessage(string msg)
+    private async void Add_Click(object? sender, RoutedEventArgs e)
+    {
+        if (Modules.SelectedItem is CoreItem item) await AddAsync([item]);
+    }
+
+    private async void AddAll_Click(object? sender, RoutedEventArgs e) =>
+        await AddAsync(_catalog!.Modules.Where(c => !ModuleLayout.Optional(c.Name)).ToList());
+
+    private Task AddAsync(List<CoreItem> modules) => RunAsync(async token =>
+    {
+        var target = _target!;
+        if (target.Kind != InstallKind.Modern) throw new InvalidOperationException("Install the launcher first.");
+        var errors = new List<string>();
+        int added = 0;
+        ReportText.Text = "";
+        foreach (var module in modules)
         {
-            var dlg = new Window
+            token.ThrowIfCancellationRequested();
+            target.RequireUnchanged(localAppData: _localAppData);
+            StatusText.Text = $"Adding {module.Name}…";
+            var stage = LauncherUpgrade.CreateStage(target.Root);
+            try
             {
-                Content = new TextBlock { Text = msg, TextWrapping = Avalonia.Media.TextWrapping.Wrap, Margin = new Avalonia.Thickness(10) },
-                Width = 400,
-                Height = 150,
-                Title = "Message"
-            };
-            await dlg.ShowDialog(this);
+                await ExtractAsync(module, stage, token);
+                target.RequireUnchanged(localAppData: _localAppData);
+                await Task.Run(() =>
+                {
+                    var transaction = LauncherUpgrade.Open(target.Root, _localAppData);
+                    using var held = transaction.Lock();
+                    transaction.CheckIdle();
+                    target.RequireUnchanged(localAppData: _localAppData);
+                    ModuleInstall.Add(target.Root, stage, module, token);
+                }, token);
+                added++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"{module.Name} • {ex.Message}");
+            }
+            finally
+            {
+                LauncherUpgrade.DiscardStage(stage);
+                ReportText.Text = $"Added {added} of {modules.Count}. Skipped or failed {errors.Count}.\n" + string.Join("\n", errors);
+            }
         }
+        StatusText.Text = errors.Count == 0 ? "Selected components installed." : "Some components were skipped. Review the report above.";
+    });
+
+    private void Launch_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_installedLauncher == null || _target?.Kind != InstallKind.Modern) return;
+            _target.RequireUnchanged(localAppData: _localAppData);
+            var executable = UpgradeFiles.Under(_target.Root, InstallTarget.LauncherFile);
+            UpgradeFiles.Check(executable, _installedLauncher);
+            Process.Start(new ProcessStartInfo(executable) { WorkingDirectory = _target.Root });
+            Close();
+        }
+        catch (Exception ex) { StatusText.Text = ex.Message; }
     }
 }

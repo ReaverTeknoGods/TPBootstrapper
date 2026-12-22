@@ -1,191 +1,64 @@
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
+namespace TPBootstrapper;
 
-namespace TPBootstrapper
+// Only known Windows components may select an installation directory. Editor tools
+// are opt-in, as in TeknoParrotUi.Common/Updater/UpdaterCore.BuildDefaultComponents.
+internal static class ModuleLayout
 {
-    public class UpdaterComponent
+    private static readonly HashSet<string> Arcade = new(StringComparer.Ordinal)
     {
-        // component name
-        public string name { get; set; }
-        // location of file to check version from, i.e TeknoParrot\TeknoParrot.dll
-        public string location { get; set; }
-        // repository name, if not set it will use name as the repo name
-        public string reponame { get; set; }
-        // if set, the changelog button will link to the commits page, if not it will link to the release directly
-        public bool opensource { get; set; } = true;
-        // if set, the updater will extract the files into this folder rather than the name folder
-        public string folderOverride { get; set; }
-        // if set, this will write the version to a text file when extracted then refer to that when checking.
-        public bool manualVersion { get; set; } = false;
-        // local version number
-        public string _localVersion;
-        public string localVersion
-        {
-            get
-            {
-                if (_localVersion == null)
-                {
-                    if (!string.IsNullOrEmpty(location) && File.Exists(location))
-                    {
-                        if (manualVersion)
-                        {
-                            var verFile = Path.Combine(Path.GetDirectoryName(location) ?? "", ".version");
-                            if (File.Exists(verFile))
-                                _localVersion = File.ReadAllText(verFile);
-                            else
-                                _localVersion = "unknown";
-                        }
-                        else
-                        {
-                            var fvi = FileVersionInfo.GetVersionInfo(location);
-                            var pv = fvi?.ProductVersion;
-                            _localVersion = (fvi != null && pv != null) ? pv : "unknown";
-                        }
-                    }
-                    else
-                    {
-                        // fallback text when file not present
-                        _localVersion = "Not installed";
-                    }
-                }
+        "TeknoAppoooh", "TeknoBankP", "TeknoFunkyBee", "TeknoHigemaru", "TeknoMCR", "TeknoMJKidai",
+        "TeknoMouser", "TeknoMrJong", "TeknoRunGun", "TeknoSpyHunter", "TeknoTimeLimit", "TeknoWilliams"
+    };
 
-                return _localVersion;
-            }
-        }
-    }
-
-    public static class UpdaterRegistry
+    private static readonly HashSet<string> Known = new(StringComparer.Ordinal)
     {
-        public static List<UpdaterComponent> components = new List<UpdaterComponent>()
+        "OpenParrotWin32", "OpenParrotx64", "TeknoParrot", "TeknoViper", "TeknoVegas", "TeknoModel1",
+        "TeknoG4", "TeknoHNG64", "TeknoHornet", "TeknoZeus", "TeknoModel2", "TeknoM2", "TeknoAGX",
+        "TeknoCobra", "TeknoS11", "TeknoS21", "TeknoS22", "TeknoMVS", "TeknoCPS", "TeknoSS32",
+        "TeknoS23", "TeknoVUnit", "TeknoGClub", "TeknoAir", "TeknoTPJC", "TeknoHDrive", "TeknoMagic",
+        "TeknoModel3", "TeknoNaomi", "TeknoParrotN2", "OpenSndGaelco", "OpenSndVoyager", "ScoreSubmission",
+        "TeknoDraw", "TeknoParrotElfLdr2", "SegaApi", "FFBBlaster", "CrediarDolphin", "Play", "RPCS3",
+        "cxbxr", "pcsx2x6", "TeknoCV", "TeknoSTV", "TeknoFL", "TeknoVP", "TeknoEagle", "Tekno3DO",
+        "TeknoCoJag", "TeknoG3D", "TeknoGRE", "TeknoTJC", "TeknoPNet", "TeknoPsikyo", "TeknoChi",
+        "TeknoTZ", "TeknoRender0", "TeknoDOS", "TeknoZR107", "TeknoTZero", "TeknoYUnit", "TeknoH1",
+        "TeknoWUnit", "TeknoTUnit", "TeknoKI", "TeknoXUnit", "TeknoDrMicro"
+    };
+
+    internal static bool Optional(string name) => name is "GTonTP" or "EXVSonTP" or "TekkenOnTP" or "PokkenOnTP";
+    internal static bool IsKnown(string name) => Known.Contains(name) || Arcade.Contains(name) || Optional(name);
+    internal static bool VersionMarker(string name) => Arcade.Contains(name) || Optional(name) ||
+        name is "TeknoParrotElfLdr2" or "CrediarDolphin" or "Play" or "TeknoTUnit" or "TeknoWUnit"
+            or "TeknoYUnit" or "TeknoXUnit";
+
+    internal static string Folder(string name) => name switch
+    {
+        "SegaApi" or "OpenSndGaelco" or "OpenSndVoyager" or "ScoreSubmission" or "TeknoDraw" => "TeknoParrot",
+        "TeknoParrotN2" => "N2",
+        "TeknoParrotElfLdr2" => "ElfLdr2",
+        _ when Optional(name) => Path.Combine("Tools", name),
+        _ when IsKnown(name) => name,
+        _ => throw new InvalidDataException("Unrecognized module.")
+    };
+
+    internal static (string Repository, string Tag) Repository(string name) => name switch
+    {
+        "RPCS3" => ("ReaverTeknoGods/rpcs3", "rpcs3x6-windows"),
+        "OpenParrotWin32" or "OpenParrotx64" => ("teknogods/OpenParrot", name),
+        "OpenSndGaelco" or "OpenSndVoyager" => ("teknogods/" + name, name),
+        _ => ("teknogods/TeknoParrot", name)
+    };
+
+    internal static bool Accepts(string name, string file)
+    {
+        if (!file.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+            new[] { "linux", "android", "macos", "osx", "arm64", "symbols" }
+                .Any(p => file.Contains(p, StringComparison.OrdinalIgnoreCase))) return false;
+        return name switch
         {
-            new UpdaterComponent
-            {
-                name = "TeknoParrotUI",
-                location = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "TeknoParrotInstaller.exe")
-            },
-            new UpdaterComponent
-            {
-                name = "OpenParrotWin32",
-                location = Path.Combine("OpenParrotWin32", "OpenParrot.dll"),
-                reponame = "OpenParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "OpenParrotx64",
-                location = Path.Combine("OpenParrotx64", "OpenParrot64.dll"),
-                reponame = "OpenParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "OpenSegaAPI",
-                location = Path.Combine("TeknoParrot", "Opensegaapi.dll"),
-                folderOverride = "TeknoParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "TeknoParrot",
-                location = Path.Combine("TeknoParrot", "TeknoParrot.dll"),
-                opensource = false
-            },
-            new UpdaterComponent
-            {
-                name = "TeknoParrotN2",
-                location = Path.Combine("N2", "TeknoParrot.dll"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                folderOverride = "N2"
-            },
-            new UpdaterComponent
-            {
-                name = "OpenSndGaelco",
-                location = Path.Combine("TeknoParrot", "OpenSndGaelco.dll"),
-                folderOverride = "TeknoParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "OpenSndVoyager",
-                location = Path.Combine("TeknoParrot", "OpenSndVoyager.dll"),
-                folderOverride = "TeknoParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "ScoreSubmission",
-                location = Path.Combine("TeknoParrot", "ScoreSubmission.dll"),
-                folderOverride = "TeknoParrot",
-                reponame = "TeknoParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "TeknoDraw",
-                location = Path.Combine("TeknoParrot", "TeknoDraw64.dll"),
-                folderOverride = "TeknoParrot",
-                reponame = "TeknoParrot"
-            },
-            new UpdaterComponent
-            {
-                name = "TeknoParrotElfLdr2",
-                location = Path.Combine("ElfLdr2", "TeknoParrot.dll"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = true,
-                folderOverride = "ElfLdr2"
-            },
-            new UpdaterComponent
-            {
-                name = "FFBBlaster",
-                location = Path.Combine("FFBBlaster","x64","FFBBlaster64.dll"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = false,
-                folderOverride = "FFBBlaster"
-            },
-            new UpdaterComponent
-            {
-                name = "CrediarDolphin",
-                location = Path.Combine("CrediarDolphin", "Dolphin.exe"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = true,
-                folderOverride = "CrediarDolphin"
-            },
-            new UpdaterComponent
-            {
-                name = "Play",
-                location = Path.Combine("Play", "Play.exe"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = true,
-                folderOverride = "Play"
-            },
-            new UpdaterComponent
-            {
-                name = "RPCS3",
-                location = Path.Combine("RPCS3", "rpcs3.exe"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = false,
-                folderOverride = "RPCS3"
-            },
-            new UpdaterComponent
-            {
-                name = "cxbxr",
-                location = Path.Combine("cxbxr", "cxbxr-ldr.exe"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = false,
-                folderOverride = "cxbxr"
-            },
-            new UpdaterComponent
-            {
-                name = "pcsx2x6",
-                location = Path.Combine("pcsx2x6", "pcsx2-qtx64.exe"),
-                reponame = "TeknoParrot",
-                opensource = false,
-                manualVersion = false,
-                folderOverride = "pcsx2x6"
-            },
+            "OpenParrotWin32" or "OpenParrotx64" => file.Equals(name + ".zip", StringComparison.OrdinalIgnoreCase),
+            "TeknoParrot" or "TeknoParrotElfLdr2" => file.StartsWith(name + "Core_", StringComparison.OrdinalIgnoreCase),
+            "cxbxr" or "pcsx2x6" => file.StartsWith(name + "_", StringComparison.OrdinalIgnoreCase),
+            _ => true
         };
     }
 }

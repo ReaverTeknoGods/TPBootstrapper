@@ -1,0 +1,10 @@
+# Key material and package inventories belong outside source control.
+*.pem
+*.pfx
+*.key
+*.pub
+*.tpm
+TestKey.xml
+inventory.json
+bin/
+obj/

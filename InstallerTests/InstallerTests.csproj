@@ -8,6 +8,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\UpdateSecurity\TestSupport\ManifestFixture.cs" Link="ManifestFixture.cs" />
     <PackageReference Include="Avalonia.Headless" Version="11.0.10" />
     <ProjectReference Include="..\TPBootstrapper\TPBootstrapper.csproj" />
   </ItemGroup>

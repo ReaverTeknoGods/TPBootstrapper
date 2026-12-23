@@ -122,6 +122,7 @@ internal sealed record InstallTarget(string Root, InstallKind Kind, Version? Ver
             throw new InvalidOperationException("Run this installer from outside the 1.0 folder before upgrading.");
         if (Kind == InstallKind.Modern && package.Version < Version)
             throw new InvalidOperationException("A newer launcher is already installed. Downgrades are disabled.");
+        package.RequireSigned();
     }
 
     internal void RequireUnchanged(string? stage = null, string? localAppData = null)
@@ -153,6 +154,7 @@ internal static class ModuleInstall
 {
     internal static void Add(string root, string stage, CoreItem module, CancellationToken token)
     {
+        module.RequireSigned();
         string folder = Path.Combine(root, ModuleLayout.Folder(module.Name));
         if (ModuleLayout.VersionMarker(module.Name))
         {

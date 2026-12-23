@@ -1,0 +1,36 @@
+<Project>
+  <!-- Only the public RSA-3072 modulus is embedded. An unconfigured developer
+       build can run locally but cannot authenticate or install updates. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)UpdateManifest.cs" Link="UpdateSecurity\UpdateManifest.cs" />
+    <EmbeddedResource Include="$(TPUpdatePublicKeyFile)" Condition="'$(TPUpdatePublicKeyFile)' != ''"
+                      LogicalName="TeknoParrot.UpdatePublicKey" WithCulture="false" Link="UpdateSecurity\UpdatePublicKey.bin" />
+  </ItemGroup>
+  <UsingTask TaskName="ValidateTPUpdatePublicKey" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <KeyPath ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Method" Language="cs"><![CDATA[
+      public override bool Execute()
+      {
+        var file = new System.IO.FileInfo(KeyPath);
+        if (!file.Exists || file.Length != 384) {
+            Log.LogError("Expected a 384-byte RSA-3072 public modulus. Never supply private key material.");
+        } else {
+            var key = System.IO.File.ReadAllBytes(file.FullName);
+            if (key[0] < 128 || (key[383] & 1) == 0)
+                Log.LogError("Invalid update public modulus.");
+        }
+        return !Log.HasLoggedErrors;
+      }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="CheckTPUpdateTrustRoot" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="('$(Configuration)' == 'Release' or '$(TPUpdatePublicKeyFile)' != '') and !Exists('$(TPUpdatePublicKeyFile)')"
+           Text="Set TPUpdatePublicKeyFile to the trusted 384-byte public modulus before building for distribution." />
+    <ValidateTPUpdatePublicKey KeyPath="$(TPUpdatePublicKeyFile)" Condition="'$(TPUpdatePublicKeyFile)' != ''" />
+  </Target>
+</Project>

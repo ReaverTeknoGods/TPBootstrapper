@@ -1,11 +1,24 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using TeknoParrot.UpdateSecurity;
 
 namespace TPBootstrapper;
 
 internal sealed record CoreItem(string Name, Version Version, Uri Url, long Bytes, string Sha256)
 {
+    // Keep the verified snapshot with its own selection, including during a multi-module install.
+    internal UpdateManifest? Manifest { get; init; }
+
+    internal void RequireSigned() => VerifyDigest(Bytes, Convert.FromHexString(Sha256));
+
+    internal void VerifyDigest(long length, byte[] digest)
+    {
+        if (Manifest == null)
+            throw new InvalidDataException("Missing signed update manifest. Refresh and try again.");
+        Manifest.Require("windows", Name, Version.ToString(), Url.AbsoluteUri).VerifyDigest(length, digest);
+    }
+
     public bool IsLauncher => Name == WindowsCatalog.Launcher;
     public override string ToString() => $"{(IsLauncher ? "TeknoParrot UI" : Name)}   {Version}   ({Bytes / 1048576d:N1} MB)";
 }
@@ -23,7 +36,8 @@ internal sealed record WindowsCatalog(CoreItem LauncherPackage, List<CoreItem> M
     private static readonly Regex FourPart = new(@"(?<![0-9.])[0-9]+(?:\.[0-9]+){3}(?![0-9])",
         RegexOptions.CultureInvariant);
 
-    internal static WindowsCatalog Parse(string body)
+    // An unsigned parse is only useful for offline feed diagnostics. It cannot authorize an install.
+    internal static WindowsCatalog Parse(string body, UpdateManifest? manifest = null)
     {
         var entries = JsonSerializer.Deserialize<Entry[]>(body, Json) ?? throw new InvalidDataException("Missing Windows catalog.");
         var modules = new List<CoreItem>();
@@ -43,7 +57,8 @@ internal sealed record WindowsCatalog(CoreItem LauncherPackage, List<CoreItem> M
             {
                 if (name != Launcher && !ModuleLayout.IsKnown(name))
                     throw new InvalidDataException("Unrecognized component.");
-                var item = SelectAsset(name, entry!.Release);
+                var item = SelectAsset(name, entry!.Release) with { Manifest = manifest };
+                if (manifest != null) item.RequireSigned();
                 if (item.IsLauncher) launcher = item;
                 else modules.Add(item);
             }

@@ -4,6 +4,8 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TeknoParrot.UpdateSecurity;
+using TeknoParrot.UpdateSecurity.Tests;
 using TPBootstrapper;
 
 if (args is ["--catalog", var responseFile])
@@ -11,6 +13,7 @@ if (args is ["--catalog", var responseFile])
     // Replay saved responses locally. Never emit package digests, URLs or release notes.
     string body = File.ReadAllText(responseFile);
     var result = WindowsCatalog.Parse(body);
+    Console.WriteLine("Feed format only. This diagnostic does not verify signatures or authorize installation.");
     using var document = JsonDocument.Parse(body);
     var components = document.RootElement.EnumerateArray().ToArray();
     var main = result.LauncherPackage;
@@ -50,7 +53,7 @@ void Reject(Action action, string label)
 async Task RejectAsync(Func<Task> action, string label)
 {
     try { await action(); }
-    catch (Exception e) when (e is InvalidDataException or InvalidOperationException or IOException or OperationCanceledException)
+    catch (Exception e) when (e is InvalidDataException or InvalidOperationException or IOException or OperationCanceledException or HttpRequestException)
     { Expect(true, label); return; }
     throw new Exception("Accepted " + label);
 }
@@ -119,12 +122,61 @@ var stub = new Stub();
 using var client = new HttpClient(stub);
 var cache = Folder("cache");
 var delivery = new PackageDelivery(client, cache);
+const string manifestUrl = "https://github.com/teknogods/TeknoParrot/releases/download/TPUpdateManifest/updates-v1.tpm";
+var unsigned = catalog;
+var deniedStage = Folder("rejected packages");
+var noProgress = new InlineProgress(_ => throw new Exception("Unauthenticated download started"));
+await RejectAsync(() => delivery.ExtractAsync(ui, deniedStage, noProgress, default), "unsigned diagnostic parse cannot authorize a download");
+await RejectAsync(() => delivery.CheckApprovalAsync(ui, default), "website approval cannot authorize an unsigned launcher");
+Reject(() => ModuleInstall.Add(deniedStage, deniedStage, catalog.Modules.Single(), default), "unsigned module cannot be installed");
+static string Row(CoreItem item, byte[] data) =>
+    ManifestFixture.Row("windows", item.Name, item.Version.ToString(), item.Url.AbsoluteUri, data);
+var signed = ManifestFixture.Create(Row(ui, archive), Row(catalog.Modules.Single(), archive));
+byte[]? manifest = null;
 stub.Response = request =>
 {
+    if (request.RequestUri!.AbsoluteUri == manifestUrl)
+        return manifest == null ? new(HttpStatusCode.NotFound) : new(HttpStatusCode.OK) { Content = new ByteArrayContent(manifest) };
     Expect(request.RequestUri!.AbsolutePath == "/api/updates/windows/components", "Windows catalog endpoint");
     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(feed) };
 };
-await delivery.CatalogAsync(default);
+await RejectAsync(() => delivery.CatalogAsync(default), "missing signed manifest");
+var tampered = signed.ToArray();
+tampered[^1] ^= 1;
+manifest = tampered;
+await RejectAsync(() => delivery.CatalogAsync(default), "invalid signature");
+manifest = signed.ToArray();
+manifest[manifest.AsSpan().IndexOf("TeknoH1"u8) + 6] ^= 1;
+await RejectAsync(() => delivery.CatalogAsync(default), "modified manifest payload");
+var expired = DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeSeconds();
+manifest = ManifestFixture.Sign($"TP-UPDATES/1\t{expired}\t{expired + 86400}\n{Row(ui, archive)}\n");
+await RejectAsync(() => delivery.CatalogAsync(default), "correctly signed expired manifest");
+var previous = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds();
+manifest = ManifestFixture.Sign($"TP-UPDATES/1\t{previous}\t{previous + 86400}\n{Row(ui, archive)}\n");
+await RejectAsync(() => delivery.CatalogAsync(default), "signed but superseded launcher manifest still within its validity period");
+manifest = ManifestFixture.Create(ManifestFixture.Row("linux", ui.Name, ui.Version.ToString(), ui.Url.AbsoluteUri, archive));
+await RejectAsync(() => delivery.CatalogAsync(default), "signed package from a different platform");
+manifest = ManifestFixture.Create(Row(ui, new byte[archive.Length]));
+await RejectAsync(() => delivery.CatalogAsync(default), "launcher digest differs from signed release");
+manifest = ManifestFixture.Create(Row(ui, archive));
+var limited = await delivery.CatalogAsync(default);
+Expect(limited.Modules.Count == 0 && limited.Unavailable.Contains("TeknoH1"), "unsigned optional components stay unavailable");
+manifest = signed;
+catalog = await delivery.CatalogAsync(default);
+ui = catalog.LauncherPackage;
+Expect(catalog.Modules.Single().Name == "TeknoH1", "signed optional component available");
+stub.Response = _ => throw new Exception("Unexpected package request before authentication");
+foreach (var mismatch in new[]
+{
+    ui with { Bytes = ui.Bytes + 1 },
+    ui with { Version = new Version("2.0.0.235") },
+    ui with { Url = catalog.Modules.Single().Url },
+    ui with { Name = "TeknoH1" },
+    ui with { Sha256 = new string('0', 64) }
+})
+    await RejectAsync(() => delivery.ExtractAsync(mismatch, deniedStage, noProgress, default), "changed release metadata rejected before transfer");
+Expect(!Directory.EnumerateFileSystemEntries(deniedStage).Any() && !Directory.EnumerateFileSystemEntries(cache).Any(),
+    "rejected updates leave cache and destination untouched");
 stub.Response = request =>
 {
     Expect(request.RequestUri!.AbsolutePath == "/api/updates/windows/migration" &&
@@ -222,6 +274,9 @@ var stage = LauncherUpgrade.CreateStage(root);
 var fresh = new InstallTarget(root, InstallKind.Empty);
 fresh.RequireUnchanged(stage);
 var partial = Path.Combine(cache, digest + ".partial");
+await File.WriteAllBytesAsync(partial, archive);
+await RejectAsync(() => delivery.ExtractAsync(unsigned.LauncherPackage, stage, noProgress, default), "complete cache still requires signed metadata");
+Expect(!Directory.EnumerateFileSystemEntries(stage).Any(), "no extraction from an unauthorized cache");
 await File.WriteAllBytesAsync(partial, archive[..12]);
 stub.Response = request =>
 {
@@ -245,6 +300,23 @@ Expect(updates.SequenceEqual([
 Expect(File.ReadAllText(Path.Combine(stage, "libs", "test.dll")) == "test" && !File.Exists(partial), "verified extraction to isolated stage");
 LauncherUpgrade.DiscardStage(stage);
 Expect(!Directory.EnumerateFileSystemEntries(root).Any(), "cancelled fresh install");
+var moduleRoot = Folder("components");
+var moduleStage = LauncherUpgrade.CreateStage(moduleRoot);
+var signedModule = catalog.Modules.Single();
+var changedBytes = archive.ToArray();
+changedBytes[0] ^= 1;
+stub.Response = _ => new(HttpStatusCode.OK) { Content = new ByteArrayContent(changedBytes) };
+await RejectAsync(() => delivery.ExtractAsync(signedModule, moduleStage, progress, default), "same-size modified module download rejected");
+Expect(!Directory.EnumerateFileSystemEntries(moduleStage).Any(), "no module staging after digest mismatch");
+stub.Response = request =>
+{
+    Expect(request.RequestUri == signedModule.Url, "signed module download URL");
+    return new(HttpStatusCode.OK) { Content = new ByteArrayContent(archive) };
+};
+await delivery.ExtractAsync(signedModule, moduleStage, progress, default);
+ModuleInstall.Add(moduleRoot, moduleStage, signedModule, default);
+Expect(File.ReadAllText(Path.Combine(moduleRoot, signedModule.Name, "libs", "test.dll")) == "test", "install signed optional component");
+LauncherUpgrade.DiscardStage(moduleStage);
 stage = LauncherUpgrade.CreateStage(root);
 await File.WriteAllBytesAsync(partial, new byte[archive.Length]);
 updates.Clear();
@@ -279,6 +351,7 @@ using (var zip = new ZipArchive(multi, ZipArchiveMode.Create, true))
 }
 var payload = multi.ToArray();
 var large = ui with { Bytes = payload.Length, Sha256 = Convert.ToHexString(SHA256.HashData(payload)) };
+large = large with { Manifest = UpdateManifest.Parse(ManifestFixture.Create(Row(large, payload))) };
 var saved = Path.Combine(cache, large.Sha256 + ".partial");
 stub.Response = _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
 foreach (string phase in new[] { "Downloading", "Verifying download", "Extracting files" })
@@ -427,17 +500,21 @@ await RejectAsync(() => tx.InstallAsync(checkpoint, stage2, () => throw new IOEx
 Expect(File.ReadAllText(entryPoint) == "previous" && tx.State().Pending == null, "automatic rollback");
 LauncherUpgrade.DiscardStage(stage2);
 bool paused = false;
+bool badSignature = false;
 int windowRequests = 0;
 stub.Response = request =>
 {
     Interlocked.Increment(ref windowRequests);
+    if (request.RequestUri!.AbsoluteUri == manifestUrl)
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(badSignature ? tampered : signed) };
     if (request.RequestUri!.AbsolutePath.EndsWith("/migration"))
         return new HttpResponseMessage(paused ? HttpStatusCode.NotFound : HttpStatusCode.OK)
             { Content = new StringContent(JsonSerializer.Serialize(approval, new JsonSerializerOptions(JsonSerializerDefaults.Web))) };
     return new HttpResponseMessage(HttpStatusCode.OK)
         { Content = request.RequestUri!.AbsolutePath.EndsWith(".zip") ? new ByteArrayContent(archive) : new StringContent(feed) };
 };
-WindowTests.Run(Folder("window"), delivery, ui.Sha256, value => paused = value, () => windowRequests, Expect);
+WindowTests.Run(Folder("window"), delivery, ui.Sha256, value => paused = value, value => badSignature = value,
+    () => windowRequests, Expect);
 Console.WriteLine($"{passed} checks passed.");
 
 sealed class InlineProgress(Action<PackageProgress> action) : IProgress<PackageProgress>

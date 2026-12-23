@@ -1,4 +1,6 @@
 using System.Text.Json;
+using TeknoParrot.UpdateSecurity;
+using TeknoParrot.UpdateSecurity.Tests;
 using TPBootstrapper;
 
 // Reproduce the Windows response layout, including older release names and absent
@@ -28,12 +30,20 @@ internal static class WindowsFeedFixture
         expect(catalog.Modules.Single(m => m.Name == "RPCS3").Version == new Version(1, 0, 0, 9) &&
             catalog.Modules.Single(m => m.Name == "TeknoZR107").Version == new Version(0, 1, 0, 9),
             "honor the RPCS3 repository override and the TeknoZR107 filename without a separator");
-        var replenished = WindowsCatalog.Parse(Build(restoreMissingDigests: true));
+        var fullFeed = Build(restoreMissingDigests: true);
+        var replenished = WindowsCatalog.Parse(fullFeed);
         expect(replenished.Modules.Count == 82 && replenished.Unavailable.Count == 0,
             "N2 and sound package formats are accepted once digests are present");
+        var signed = WindowsCatalog.Parse(fullFeed, Sign(replenished.Modules.Append(replenished.LauncherPackage)));
+        expect(signed.Modules.Count == 82 && signed.Unavailable.Count == 0,
+            "signed manifest covers launcher, all Windows components and their repository overrides");
         expect(!ModuleLayout.VersionMarker("TeknoKI"), "read TeknoKI version from the executable");
         CheckLegacyPins(expect);
     }
+
+    private static UpdateManifest Sign(IEnumerable<CoreItem> items) =>
+        UpdateManifest.Parse(ManifestFixture.Create(items.Select(item => ManifestFixture.Row("windows", item.Name,
+            item.Version.ToString(), item.Url.AbsoluteUri, item.Bytes, Convert.FromHexString(item.Sha256))).ToArray()));
 
     private static void CheckLegacyPins(Action<bool, string> expect)
     {
@@ -58,6 +68,11 @@ internal static class WindowsFeedFixture
             CoreItem? Read(object release) => WindowsCatalog.Parse(JsonSerializer.Serialize(
                 new object[] { launcher, new { component, release } })).Modules.SingleOrDefault();
             expect(Read(release)?.Sha256 == hash, $"pin original {component} archive");
+            var body = JsonSerializer.Serialize(new object[] { launcher, new { component, release } });
+            var ui = WindowsCatalog.Parse(body).LauncherPackage;
+            expect(WindowsCatalog.Parse(body, Sign([ui])).Modules.Count == 0 &&
+                WindowsCatalog.Parse(body, Sign([ui, Read(release)!])).Modules.Single().Sha256 == hash,
+                $"reviewed {component} checksum still needs a signed entry");
             expect(Read(release with { id = releaseId + 1 }) == null &&
                 Read(release with { name = "1.0.0.5" }) == null &&
                 Read(release with { prerelease = true }) == null &&

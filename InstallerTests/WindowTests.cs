@@ -8,7 +8,7 @@ using TPBootstrapper;
 internal static class WindowTests
 {
     internal static void Run(string workspace, PackageDelivery delivery, string packageHash, Action<bool> setPaused,
-        Func<int> requests, Action<bool, string> expect)
+        Action<bool> rejectManifest, Func<int> requests, Action<bool, string> expect)
     {
         AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
         string Folder(string name) => Directory.CreateDirectory(Path.Combine(workspace, name)).FullName;
@@ -83,6 +83,12 @@ internal static class WindowTests
             var primary = ButtonOf(normal, "PrimaryBtn");
             expect(primary.IsVisible && primary.IsEnabled && primary.Content?.ToString() == "Install launcher",
                 "empty folder offers a direct install");
+            rejectManifest(true);
+            Click(normal, "RefreshBtn");
+            expect(NoActions(normal) && !string.IsNullOrWhiteSpace(Status(normal)) && !Directory.EnumerateFileSystemEntries(empty).Any(),
+                "failed manifest refresh clears a previously valid launcher and blocks install");
+            rejectManifest(false);
+            Click(normal, "RefreshBtn");
             expect(Find<CheckBox>(normal, "Consent").IsChecked != true && !ButtonOf(normal, "ConfirmBtn").IsEnabled &&
                 !Find<StackPanel>(normal, "ModulePanel").IsVisible, "no implicit consent or early component install");
             primary.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -148,7 +154,7 @@ internal static class WindowTests
             selection = classic;
             Click(normal, "UpgradeBtn");
             expect(primary.IsVisible && primary.IsEnabled && primary.Content?.ToString() == "Prepare upgrade" &&
-                requests() == initial + 2, "manual upgrade checks catalog and approval");
+                requests() == initial + 3, "manual upgrade checks manifest, catalog and approval");
             Click(normal, "HomeBtn");
             var priorPicks = picks;
             var direct = Open("--migrate-from", classic);
@@ -175,6 +181,11 @@ internal static class WindowTests
             Click(normal, "RepairBtn");
             expect(primary.Content?.ToString() == "Review repair or update" &&
                 Find<StackPanel>(normal, "ModulePanel").IsEffectivelyVisible, "recognized 2.0 offers repair and add-only components");
+            rejectManifest(true);
+            Click(normal, "RefreshBtn");
+            expect(NoActions(normal), "unauthenticated update cannot offer repair or component downloads");
+            rejectManifest(false);
+            Click(normal, "RefreshBtn");
             selection = null;
             Click(normal, "BrowseBtn");
             expect(Find<TextBox>(normal, "InstallDirTextBox").Text == modern && primary.IsVisible,

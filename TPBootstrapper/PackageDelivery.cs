@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using TeknoParrot.UpdateSecurity;
 
 namespace TPBootstrapper;
 
@@ -30,11 +31,15 @@ internal sealed class PackageDelivery(HttpClient client, string cache)
 {
     private const string Endpoint = "https://teknoparrot.com/api/updates/windows/";
 
-    public async Task<WindowsCatalog> CatalogAsync(CancellationToken token) =>
-        WindowsCatalog.Parse(await client.GetStringAsync(Endpoint + "components", token));
+    public async Task<WindowsCatalog> CatalogAsync(CancellationToken token)
+    {
+        var manifest = await UpdateManifest.FetchAsync(client, token);
+        return WindowsCatalog.Parse(await client.GetStringAsync(Endpoint + "components", token), manifest);
+    }
 
     public async Task CheckApprovalAsync(CoreItem launcher, CancellationToken token)
     {
+        launcher.RequireSigned();
         using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint + "migration");
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
         using var response = await client.SendAsync(request, token);
@@ -46,12 +51,13 @@ internal sealed class PackageDelivery(HttpClient client, string cache)
         approval.RequireMatch(launcher, typeof(PackageDelivery).Assembly.GetName().Version);
     }
 
-    // A partial download carries no authority. Only the current feed chooses the
-    // expected size and digest. Keep the verified file open exclusively until extraction finishes.
+    // Recheck signed metadata before any request or cache access. Hash the actual bytes
+    // once and hold the verified file open exclusively through extraction.
     public async Task<HashSet<string>> ExtractAsync(CoreItem package, string stage, IProgress<PackageProgress> progress,
         CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        package.RequireSigned();
         SafePackage.CheckLinks(cache);
         Directory.CreateDirectory(cache);
         var path = Path.Combine(cache, package.Sha256 + ".partial");
@@ -102,11 +108,13 @@ internal sealed class PackageDelivery(HttpClient client, string cache)
                 verification.Report(file.Position);
             }
             token.ThrowIfCancellationRequested();
-            if (Convert.ToHexString(hash.GetHashAndReset()) != package.Sha256)
+            byte[] digest = hash.GetHashAndReset();
+            if (Convert.ToHexString(digest) != package.Sha256)
             {
                 file.SetLength(0);
                 throw new InvalidDataException("Package verification failed. Retry with a fresh download.");
             }
+            package.VerifyDigest(file.Length, digest);
         }
         file.Position = 0;
         var files = await SafePackage.ExtractAsync(file, stage, token, progress);
